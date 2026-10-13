@@ -133,6 +133,24 @@ What is confirmed
    - 0x09: reset a small set of globals/ctx fields
 
 9. PC opcode names cannot be trusted for PS2 semantics.
+
+10. Framing and text detection (sub_108A50, confirmed byte by byte):
+    - Every non-text unit is: u16 opcode, u16 argc, argc * (u16 kind, u16 value).
+      argc is read at s0+2 before the dispatch chain (0x10988C), so it is always
+      present regardless of opcode.
+    - A word is text iff (word >= 0x8000) or (0x44D <= word <= 0x47A).
+      Text words carry no argc and are consumed one word at a time (0x1090DC).
+
+11. Code area and control-flow targets (confirmed):
+    - ctx+0x18 is the code-area base = block_ptr + 4 + 2*count1 = code_words[0]
+      (sub_113850 mode 0). Therefore a control-flow argument is a plain word
+      index into this block's code_words.
+    - Jump/branch handlers compute: s0 = ctx[0x18] + 2 * argvalue.
+    - A branch argument is relocatable only when its kind == 0 (immediate).
+    - 0x05 (scene id, entry index) and 0x06 (entry index) target the block's
+      entry table (table1), not raw code offsets; the entry table itself is a
+      list of code_words word indices, so it is relocated automatically by
+      recomputing entry offsets on encode.
 """
 
 
@@ -145,11 +163,11 @@ DEFAULT_ELF = Path("SLPS_254.12")
 DEFAULT_TBL = Path("font") / "font.tbl"
 
 FULL_TEXT_SEQS = (
-    ("family", tuple(range(0x44D, 0x453))),
-    ("name", tuple(range(0x457, 0x45D))),
-    ("nick", tuple(range(0x461, 0x467))),
-    ("hira", tuple(range(0x46B, 0x471))),
-    ("kata", tuple(range(0x475, 0x47B))),
+    ("family", tuple(range(0x44D, 0x453))),    # 姓氏
+    ("name", tuple(range(0x457, 0x45D))),     # 名字
+    ("nick", tuple(range(0x461, 0x467))),      # 昵称
+    ("hira", tuple(range(0x46B, 0x471))),      # 平假名 (缩写)
+    ("kata", tuple(range(0x475, 0x47B))),      # 片假名 (缩写)
 )
 
 FULL_TEXT_SEQ_MAP = {label: set(seq) for label, seq in FULL_TEXT_SEQS}
@@ -165,6 +183,7 @@ PARTIAL_TEXT_LOOKUP = {
     for index, word in enumerate(seq, start=1)
 }
 TEXT_TOKEN_RE = re.compile(r"<([a-z0-9]+(?::[0-9]+)?)>")
+RAW_WORD_TOKEN_RE = re.compile(r"<w([0-9a-f]{4})>")
 
 OP_NAMES = {
     0x0000: "seen_set_0",
@@ -220,9 +239,72 @@ OP_NAMES = {
     0x0068: "call_136D70_mode5_2",
     0x0069: "call_136D70_mode5_2_alt",
     0x00FF: "seen_set_ff",
+
+    # ── 0x3E8-0x4B2 文本/消息显示家族 (语义对齐 dat.py, IDA 逐 handler 核对) ──
+    #   全部参数都是数据值(经 sub_113AD0 求值), 不作为代码区 word 偏移 → 不参与重定位。
+    #   0x3E8 handler(loc_10EF04) 先调 sub_103F80, 再落入 0x3F4 公共尾。
+    #   0x3E9 / 0x3F3 / 0x4B2 三码共用同一 handler(loc_10EFB4), 只做"记录+前进",
+    #   差异靠 opcode 在渲染器分派; 故 0x3F3 的名称源自 DAT/渲染器语义, handler 层无法区分。
+    0x03E8: "br",                    # 换行
+    0x03E9: "br_keep_x",             # 换行变体
+    0x03EA: "click_wait",            # 等待点击(继续箭头)
+    0x03EB: "click_wait_bare",       # 等待点击(无箭头/图标)
+    0x03EC: "click_wait_auto",       # 等待点击(自动播放图标)
+    0x03F0: "text_speed",
+    0x03F1: "auto_off",             # ctx[0x84]=0
+    0x03F2: "auto_on",              # ctx[0x84]=1
+    0x03F3: "pos_x",                # 设置文本 x 坐标
+    0x03F4: "pos_y",                # 设置文本 y 坐标
+    0x03F5: "page_wait",            # 翻页等待点击
+    0x03FC: "msg_reset",
+    0x03FD: "msg_wait_idle",
+    0x03FE: "msg_sync",
+    0x0400: "msg_flags",
+    0x0401: "voice_play",           # 语音播放
+    0x0402: "voice_check",          # 语音比对(同 ID 不重播)
+    0x0403: "wait_frame",           # 按参数计算等待帧数
+    0x0406: "msg_voice_id",
+    0x040A: "msg_layer_reset",
+    0x040B: "msg_layer_wait",
+    0x040C: "msg_layer_toggle",
+    0x040D: "msg_layer_close",
+    0x040E: "msg_layer_toggle_wait",
+    0x047E: "voiced",               # 带语音对话段开始
+    0x047F: "voice_wait",           # 等待语音结束
+    0x0480: "nop",
+    0x04B0: "furi_mark",            # 振り仮名开始
+    0x04B1: "furi_read",            # 注音开始
+    0x04B2: "furi_end",             # 注音结束
 }
 
 NAME_TO_OPCODE = {name: op for op, name in OP_NAMES.items()}
+
+# ── 跳转/分支参数模型 (IDA sub_108A50 逐 case 核实, 同 dat.py) ──────────────
+# FLOW_ARG_IDX[op] = 作为"代码区 word 偏移跳转目标"的参数下标; None = 全部参数。
+#   引擎取目标: s0 = ctx[0x18](代码区基址) + 2 * 参数value, 不经过入口表 →
+#   改变文本长度会使这些偏移失效, 故解码渲染成 block:cmd 引用、编码时重定位。
+#   0x05/0x06 的 (场景号, 入口号) / 入口号 是入口表下标, 与代码布局无关, 不重定位。
+FLOW_ARG_IDX: dict[int, tuple[int, ...] | None] = {
+    0x3C: (0,),
+    0x3D: (2,), 0x3E: (2,), 0x3F: (2,), 0x40: (2,), 0x41: (2,),
+    0x42: (2,), 0x43: (2,), 0x44: (2,),
+    0x45: None,   # jtable: arg0=索引表达式, arg1=模数, args[2..argc-1] 全是目标
+    0x48: (0,),
+    0x49: None,   # jrand: sub_1008E0()%argc 选中, args[0..argc-1] 全是目标
+    0x4A: (0,),
+    0x50: None,   # ui_modal: 动态下标, 全部参数都可能是代码偏移
+}
+
+
+def flow_indices(op: int, argc: int) -> tuple[int, ...]:
+    spec = FLOW_ARG_IDX.get(op)
+    if spec is None:
+        if op == 0x45:
+            return tuple(range(2, max(argc, 2)))
+        if op in (0x49, 0x50):
+            return tuple(range(argc))
+        return ()
+    return spec
 
 
 def u16(data: bytes, off: int) -> int:
@@ -262,7 +344,7 @@ class Arg:
         return f"t{self.kind}({self.value})"
 
 
-@dataclass(frozen=True)
+@dataclass
 class Instr:
     offset_words: int
     op: int
@@ -270,20 +352,33 @@ class Instr:
     args: list[Arg]
     raw: list[int]
     issue: str = ""
+    # 单独一条全角空格文本指令 → indent 伪命令, 不进 txt, 编码时动态生成空格
+    indent: bool = False
 
     def is_text(self) -> bool:
+        if self.indent:
+            return False
         return is_text_word(self.op)
 
     def name(self) -> str:
+        if self.indent:
+            return "indent"
         if self.is_text():
             return "text"
         return OP_NAMES.get(self.op, f"op_{self.op:04X}")
 
-    def render(self, text_refs: dict[int, int]) -> str:
+    def render(self, refs: dict[int, str], text_refs: dict[int, int]) -> str:
         if self.is_text():
             body = f"text({text_refs[self.offset_words]})"
         else:
-            parts = [arg.render() for arg in self.args]
+            flow_idx = flow_indices(self.op, len(self.args))
+            parts = []
+            for index, arg in enumerate(self.args):
+                if index in flow_idx and arg.kind == 0:
+                    # 代码区 word 偏移跳转目标 → 渲染成 block:cmd 引用, 编码时重定位
+                    parts.append(refs.get(arg.value, str(arg.value)))
+                else:
+                    parts.append(arg.render())
             body = f"{self.name()}({','.join(parts)})" if parts else f"{self.name()}()"
         if self.issue:
             return f"{body} ; !!! ALIGNMENT_ERROR: {self.issue} !!!"
@@ -327,6 +422,8 @@ def encode_text_plain(text: str) -> list[int]:
         raise ValueError("text encoded to odd byte length")
     for i in range(0, len(encoded), 2):
         word = (encoded[i] << 8) | encoded[i + 1]
+        if word == 0x849F:
+            word = 0x86A2  # 引擎绘制特判: 存 0x86A2, 绘制时映射为 0x849F
         words.append(word)
     return words
 
@@ -335,7 +432,15 @@ def encode_text_content(text: str) -> list[int]:
     words: list[int] = []
     pos = 0
     while pos < len(text):
+        raw_match = RAW_WORD_TOKEN_RE.search(text, pos)
         match = TEXT_TOKEN_RE.search(text, pos)
+        if raw_match and (not match or raw_match.start() <= match.start()):
+            # <wXXXX> 原始字: 直接写回, 绕过译文转换, 保证字节级往返
+            if raw_match.start() > pos:
+                words.extend(encode_text_plain(text[pos : raw_match.start()]))
+            words.append(int(raw_match.group(1), 16))
+            pos = raw_match.end()
+            continue
         if not match:
             words.extend(encode_text_plain(text[pos:]))
             break
@@ -358,10 +463,39 @@ def encode_text_content(text: str) -> list[int]:
 def decode_text_word(word: int) -> str:
     if word in {0x0000, 0xFFFF}:
         return ""
+    if word == 0x86A2:
+        return "─"                    # 引擎绘制时特判映射为 0x849F
+    if word == 0x849F:
+        return "<w849f>"              # 字面 0x849F 与映射值分开表示, 保证字节级往返
     if word in PARTIAL_TEXT_MAP:
         return PARTIAL_TEXT_MAP[word]
     data = bytes((word >> 8, word & 0xFF))
-    return data.decode(TEXT_ENCODING, errors="ignore")
+    text = data.decode(TEXT_ENCODING, errors="ignore")
+    if not text:
+        return f"<w{word:04x}>"        # 当前编码下不可映射的字, 保留原字避免静默丢失
+    return text
+
+
+def space_word() -> int:
+    """全角空格 (U+3000) 在当前 TEXT_ENCODING 下的 word 值 (cp932 → 0x8140)。"""
+    data = "\u3000".encode(TEXT_ENCODING)
+    if len(data) != 2:
+        raise ValueError(f"cannot encode U+3000 under {TEXT_ENCODING}")
+    return (data[0] << 8) | data[1]
+
+
+def mark_indent(instrs: list[Instr]) -> list[Instr]:
+    """把单独一条全角空格文本指令标记为 indent 伪命令 (不进 txt)。"""
+    for instr in instrs:
+        if (
+            not instr.indent
+            and not instr.issue
+            and instr.is_text()
+            and len(instr.raw) == 1
+            and decode_text_word(instr.raw[0]) == "\u3000"
+        ):
+            instr.indent = True
+    return instrs
 
 
 def render_text_content(words: list[int]) -> str:
@@ -484,6 +618,40 @@ def build_text_table(instrs: list[Instr]) -> tuple[dict[int, int], list[str]]:
     return text_refs, text_lines
 
 
+def collect_targets(entry_offsets: list[int], instrs: list[Instr], code_words: int) -> set[int]:
+    """收集所有跳转目标 word 偏移 (入口点 + 流控制参数), 供切分文本块和建引用表。"""
+    targets = {offset for offset in entry_offsets if 0 <= offset < code_words}
+    for instr in instrs:
+        if instr.issue or instr.is_text() or not instr.args:
+            continue
+        for index in flow_indices(instr.op, len(instr.args)):
+            if index >= len(instr.args):
+                continue
+            arg = instr.args[index]
+            if arg.kind == 0 and 0 <= arg.value < code_words:
+                targets.add(arg.value)
+    return targets
+
+
+def build_ref_map(entry_offsets: list[int], instrs: list[Instr], code_words: int) -> dict[int, str]:
+    """word 偏移 → "block:cmd" 标签, 用于把跳转目标渲染成可重定位的引用。"""
+    entries = sorted((offset, idx) for idx, offset in enumerate(entry_offsets) if 0 <= offset < code_words)
+    refs: dict[int, str] = {}
+    current_block = -1
+    current_cmd = 0
+    entry_pos = 0
+    for instr in sorted(instrs, key=lambda item: item.offset_words):
+        while entry_pos < len(entries) and instr.offset_words >= entries[entry_pos][0]:
+            current_block = entries[entry_pos][1]
+            current_cmd = 0
+            entry_pos += 1
+        if current_block < 0:
+            continue
+        refs[instr.offset_words] = f"{current_block}:{current_cmd}"
+        current_cmd += 1
+    return refs
+
+
 def render_header(issues: list[str]) -> list[str]:
     lines: list[str] = []
     if issues:
@@ -495,8 +663,10 @@ def render_header(issues: list[str]) -> list[str]:
 
 
 def write_asm(dst: Path, block: Block, instrs: list[Instr], issues: list[str]) -> list[str]:
+    code_words = len(block.code_words)
+    refs = build_ref_map(block.entry_offsets, instrs, code_words)
     entry_index_by_offset = {
-        offset: idx for idx, offset in enumerate(block.entry_offsets) if 0 <= offset < len(block.code_words)
+        offset: idx for idx, offset in enumerate(block.entry_offsets) if 0 <= offset < code_words
     }
     text_refs, text_lines = build_text_table(instrs)
     lines = render_header(issues)
@@ -511,7 +681,7 @@ def write_asm(dst: Path, block: Block, instrs: list[Instr], issues: list[str]) -
         elif current_block is None:
             current_block = -1
             lines.append("-1:{")
-        lines.append(instr.render(text_refs))
+        lines.append(instr.render(refs, text_refs))
     if current_block is not None:
         lines.append("}")
     dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -523,14 +693,15 @@ def write_txt(dst: Path, text_lines: list[str]) -> None:
 
 
 def read_text_lines(path: Path) -> list[str]:
-    with path.open("r", encoding="utf-8", newline="") as handle:
+    # utf-8-sig: 有 BOM 自动剥掉, 无 BOM 等同 utf-8
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
         return [line.rstrip("\r\n") for line in handle]
 
 
 def parse_asm(path: Path) -> list[AsmCommand]:
     commands: list[AsmCommand] = []
     current_block = -1
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
         line = raw_line.split(";", 1)[0].rstrip()
         if not line:
             continue
@@ -555,7 +726,7 @@ def parse_call(text: str) -> tuple[str, list[str]]:
     return name, args
 
 
-def parse_arg(token: str) -> Arg:
+def parse_arg(token: str, refs: dict[tuple[int, int], int], flow_target: bool) -> Arg:
     if re.fullmatch(r"f[0-9]+", token):
         return Arg(1, int(token[1:]))
     if re.fullmatch(r"v[0-9]+", token):
@@ -563,10 +734,21 @@ def parse_arg(token: str) -> Arg:
     match = re.fullmatch(r"t([0-9]+)\(([0-9]+)\)", token)
     if match:
         return Arg(int(match.group(1)), int(match.group(2)))
+    if flow_target:
+        # 跳转目标必须是重定位后的 block:cmd 引用, 不接受旧格式的裸偏移
+        block_text, sep, cmd_text = token.partition(":")
+        if not sep:
+            raise ValueError(f"flow target must be a block:cmd reference: {token}")
+        key = (int(block_text), int(cmd_text))
+        if key not in refs:
+            raise ValueError(f"unknown flow target: {token}")
+        return Arg(0, refs[key])
     return Arg(0, int(token))
 
 
 def command_length(command: AsmCommand, text_lines: list[str]) -> int:
+    if command.text == "indent()":
+        return 1
     if command.text.startswith("text(") and command.text.endswith(")"):
         line_no = int(command.text[5:-1])
         if line_no < 1 or line_no > len(text_lines):
@@ -596,7 +778,11 @@ def build_entry_offsets(
     return entries, refs
 
 
-def encode_command(command: AsmCommand, text_lines: list[str]) -> list[int]:
+def encode_command(
+    command: AsmCommand, text_lines: list[str], refs: dict[tuple[int, int], int]
+) -> list[int]:
+    if command.text == "indent()":
+        return [space_word()]
     if command.text.startswith("text(") and command.text.endswith(")"):
         line_no = int(command.text[5:-1])
         if line_no < 1 or line_no > len(text_lines):
@@ -604,7 +790,8 @@ def encode_command(command: AsmCommand, text_lines: list[str]) -> list[int]:
         return encode_text_content(text_lines[line_no - 1])
     name, raw_args = parse_call(command.text)
     opcode = int(name[3:], 16) if name.startswith("op_") else NAME_TO_OPCODE[name]
-    args = [parse_arg(token) for token in raw_args]
+    flow_idx = flow_indices(opcode, len(raw_args))
+    args = [parse_arg(token, refs, index in flow_idx) for index, token in enumerate(raw_args)]
     words = [opcode, len(args)]
     for arg in args:
         words.extend((arg.kind, arg.value))
@@ -614,10 +801,10 @@ def encode_command(command: AsmCommand, text_lines: list[str]) -> list[int]:
 def encode_block_from_sources(asm_path: Path, txt_path: Path | None) -> bytes:
     commands = parse_asm(asm_path)
     text_lines = read_text_lines(txt_path) if txt_path and txt_path.exists() else []
-    entries_map, _refs = build_entry_offsets(commands, text_lines)
+    entries_map, refs = build_entry_offsets(commands, text_lines)
     code_words: list[int] = []
     for command in commands:
-        code_words.extend(encode_command(command, text_lines))
+        code_words.extend(encode_command(command, text_lines, refs))
     if entries_map:
         entry_count = max(entries_map) + 1
         entry_offsets = [entries_map[index] for index in range(entry_count)]
@@ -707,7 +894,21 @@ def extract_text(script_path: Path, out_dir: Path, elf_path: Path) -> None:
             raise ValueError(f"truncated chunk for entry {entry.index} {entry.name}")
         block = split_block(chunk)
         instrs, issues = parse_block(block, f"{entry.index:04X}_{entry.name}")
-        instrs = split_text_blocks(instrs, set(block.entry_offsets))
+        code_words = len(block.code_words)
+        instrs = split_text_blocks(instrs, collect_targets(block.entry_offsets, instrs, code_words))
+        starts = {instr.offset_words for instr in instrs}
+        for instr in instrs:
+            if instr.issue or instr.is_text() or not instr.args:
+                continue
+            for index in flow_indices(instr.op, len(instr.args)):
+                if index >= len(instr.args):
+                    continue
+                arg = instr.args[index]
+                if arg.kind == 0 and arg.value not in starts:
+                    issue = f"branch target {arg.value:#06x} not at instruction boundary"
+                    instr.issue = issue
+                    issues.append(f"{entry.index:04X}_{entry.name}:{instr.offset_words:04X}:{issue}")
+        instrs = mark_indent(instrs)
         stem = export_stem(entry.name, used, totals)
         asm_path = out_dir / f"{stem}.asm"
         txt_path = out_dir / f"{stem}.txt"
